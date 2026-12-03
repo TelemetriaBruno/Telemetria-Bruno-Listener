@@ -141,6 +141,16 @@ class IngestTelemetry:
         posicao sao best-effort."""
         return self.persist_outcome(event) is not PersistOutcome.FAILED
 
+    def enable_hold(self, held: HeldStates) -> bool:
+        """Liga o estado mantido com o Listener ja rodando: a checagem do banco
+        (main.py) roda em segundo plano e so confirma quando o banco responde.
+        Ate la cada leitura vira uma linha, como sem o estado mantido. Uma
+        atribuicao so: a thread de gravacao le `_held` a cada mensagem."""
+        if self._held is not None:
+            return False
+        self._held = held
+        return True
+
     def flush_held(self, final: bool = False) -> int:
         """Atualiza no banco o "mantido ate" dos estados abertos: os parados ha
         algum tempo, ou todos (`final`, no encerramento)."""

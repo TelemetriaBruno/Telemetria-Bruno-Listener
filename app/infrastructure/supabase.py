@@ -210,10 +210,16 @@ class SupabaseTelemetryRepository:
         _log_limitado("ERRO", "banco.insert_desistiu", tabela="telemetry", tentativas=3)
         return None
 
-    def supports_hold(self) -> bool:
-        """O banco tem as colunas do estado mantido (migration 0026)? Sem elas a
-        ingestao grava toda leitura, como antes: nada se perde por a migration
-        ainda nao ter rodado."""
+    def supports_hold(self) -> bool | None:
+        """O banco tem as colunas do estado mantido (migration 0026) e deixa
+        atualiza-las? True/False so com resposta DEFINITIVA do banco; None
+        quando ainda nao da para saber (rede, 5xx: PostgREST subindo, RDS fora).
+
+        Antes, qualquer resposta diferente de 200 virava False e desligava o
+        estado mantido ate o proximo restart. Em 02/12/2026 o RDS voltou depois
+        dos servicos (503 PGRST002) e em 03/12 o restart diario do apt subiu o
+        PostgREST junto com o Listener: o estado mantido ficou desligado e cada
+        mensagem virou uma linha (285/min so da BF6969), o que encheu o banco."""
         try:
             resp = self._http.get(
                 f"{self._rest_base}/telemetry",
@@ -222,7 +228,11 @@ class SupabaseTelemetryRepository:
             )
         except requests.RequestException as exc:
             _log("WARN", "estado.verificacao_falhou", etapa="colunas", erro=exc)
-            return False
+            return None
+        if resp.status_code >= 500:
+            _log("WARN", "estado.verificacao_falhou", etapa="colunas",
+                 status=resp.status_code, resposta=_resposta(resp))
+            return None
         if resp.status_code != 200:
             # banco sem held_until/repeats (migration 0026)
             _log("WARN", "estado.sem_colunas", status=resp.status_code, resposta=_resposta(resp))
@@ -240,9 +250,13 @@ class SupabaseTelemetryRepository:
             )
         except requests.RequestException as exc:
             _log("WARN", "estado.verificacao_falhou", etapa="permissao", erro=exc)
-            return False
+            return None
         if resp.status_code in (200, 204):
             return True
+        if resp.status_code >= 500:
+            _log("WARN", "estado.verificacao_falhou", etapa="permissao",
+                 status=resp.status_code, resposta=_resposta(resp))
+            return None
         # sem permissao de atualizar held_until/repeats
         _log("WARN", "estado.sem_permissao", status=resp.status_code, resposta=_resposta(resp))
         return False
