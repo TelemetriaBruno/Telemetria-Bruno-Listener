@@ -21,20 +21,22 @@ class MachineRepository(Protocol):
 
 
 class TelemetryRepository(Protocol):
-    def save(self, event: TelemetryEvent) -> bool:
-        """Persiste o evento. Retorna True se gravou."""
-        ...
+    """A tabela telemetry, onde cada linha e um ESTADO (domain/hold.py)."""
 
-    # Para o estado mantido (domain/hold.py). So o repositorio do banco tem; sem
-    # eles a ingestao grava toda leitura.
     def insert(self, event: TelemetryEvent) -> int | None:
-        """Persiste o evento e devolve o id da linha (0 = gravou sem saber o id;
-        None = nao gravou)."""
+        """Grava a mensagem como linha nova e devolve o id (0 = gravou sem saber
+        o id; None = nao gravou)."""
         ...
 
-    def extend_hold(self, row_id: int, held_until, repeats: int) -> bool:
-        """Grava na linha ate quando o valor durou e quantas leituras iguais
-        vieram depois da primeira."""
+    def extend_hold(self, row_id: int, held_until, repeats: int) -> bool | None:
+        """Grava na linha ate quando o valor durou e quantas mensagens iguais
+        vieram depois da primeira. True = gravou; False = falhou (tenta de novo
+        depois); None = a linha nao existe mais (apagada no banco)."""
+        ...
+
+    def last_state(self, machine_id: str, category: str):
+        """A ultima linha do topico (held_states.LastState) ou None se nao ha.
+        Levanta excecao se o banco nao respondeu."""
         ...
 
 

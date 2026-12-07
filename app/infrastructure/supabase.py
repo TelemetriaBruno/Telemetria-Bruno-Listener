@@ -10,14 +10,23 @@ nem a querystring). Os que podem se repetir a cada mensagem passam pelo
 
 import time
 
+from datetime import datetime, timezone
+
 import requests
 
+from app.application.held_states import LastState
 from app.domain.entities import Machine, TelemetryEvent
 from app.infrastructure import logfmt
 from app.infrastructure.config import Settings
 
 _log = logfmt.log
 _log_limitado = logfmt.LogLimitado()
+
+
+def _dt(valor: str) -> datetime:
+    """timestamptz do PostgREST ("2026-12-06T21:41:06.630913+00:00"); sem fuso = UTC."""
+    dt = datetime.fromisoformat(valor.replace("Z", "+00:00"))
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _resposta(resp: requests.Response) -> str:
@@ -161,15 +170,14 @@ class SupabaseTelemetryRepository:
         self._timeout = settings.http_timeout
         self._http = http
 
-    def save(self, event: TelemetryEvent) -> bool:
-        return self._insert(event, want_id=False) is not None
-
     def insert(self, event: TelemetryEvent) -> int | None:
-        """Grava e devolve o id da linha (0 = gravou mas a resposta nao trouxe o
-        id; None = nao gravou). E o id que o estado mantido atualiza depois."""
-        return self._insert(event, want_id=True)
+        """Grava a mensagem como linha nova (o comeco de um estado) e devolve o
+        id (0 = gravou mas a resposta nao trouxe o id; None = nao gravou). E o
+        id que o estado aberto atualiza depois.
 
-    def _insert(self, event: TelemetryEvent, want_id: bool) -> int | None:
+        A nova tentativa depois de erro de REDE primeiro confere se a anterior
+        ja tinha gravado: o POST pode ter chegado ao banco e so a resposta se
+        perdido, e gravar de novo seria a mesma leitura duas vezes."""
         body = {
             "tenant_id": event.tenant_id,
             "machine_id": event.machine_id,
@@ -180,18 +188,21 @@ class SupabaseTelemetryRepository:
             "received_at": event.received_at.isoformat(),
             "payload": event.payload,
         }
+        incerta = False  # uma tentativa anterior pode ter gravado
         for attempt in (1, 2, 3):
             try:
+                if incerta:
+                    ja = self._row_of(event)
+                    if ja is not None:
+                        return ja
                 resp = self._http.post(
                     f"{self._rest_base}/telemetry",
-                    params={"select": "id"} if want_id else None,
+                    params={"select": "id"},
                     json=body,
-                    headers={"Prefer": "return=representation" if want_id else "return=minimal"},
+                    headers={"Prefer": "return=representation"},
                     timeout=self._timeout,
                 )
                 if resp.status_code in (200, 201, 204):
-                    if not want_id:
-                        return 0
                     try:
                         rows = resp.json()
                         return int(rows[0]["id"]) if rows else 0
@@ -204,72 +215,78 @@ class SupabaseTelemetryRepository:
                 if 400 <= resp.status_code < 500:
                     return None
             except requests.RequestException as exc:
+                incerta = True
                 _log_limitado("WARN", "banco.insert_falhou", tabela="telemetry", erro=exc, tentativa=attempt)
             time.sleep(1.5 * attempt)
         # a leitura nao foi gravada (conta como falha no mqtt.resumo)
         _log_limitado("ERRO", "banco.insert_desistiu", tabela="telemetry", tentativas=3)
         return None
 
-    def supports_hold(self) -> bool | None:
-        """O banco tem as colunas do estado mantido (migration 0026) e deixa
-        atualiza-las? True/False so com resposta DEFINITIVA do banco; None
-        quando ainda nao da para saber (rede, 5xx: PostgREST subindo, RDS fora).
-
-        Antes, qualquer resposta diferente de 200 virava False e desligava o
-        estado mantido ate o proximo restart. Em 02/12/2026 o RDS voltou depois
-        dos servicos (503 PGRST002) e em 03/12 o restart diario do apt subiu o
-        PostgREST junto com o Listener: o estado mantido ficou desligado e cada
-        mensagem virou uma linha (285/min so da BF6969), o que encheu o banco."""
-        try:
-            resp = self._http.get(
-                f"{self._rest_base}/telemetry",
-                params={"select": "id,held_until,repeats", "limit": "1"},
-                timeout=self._timeout,
-            )
-        except requests.RequestException as exc:
-            _log("WARN", "estado.verificacao_falhou", etapa="colunas", erro=exc)
-            return None
-        if resp.status_code >= 500:
-            _log("WARN", "estado.verificacao_falhou", etapa="colunas",
-                 status=resp.status_code, resposta=_resposta(resp))
-            return None
+    def _row_of(self, event: TelemetryEvent) -> int | None:
+        """O id da linha desta mensagem, se ela ja estiver no banco. Levanta
+        RequestException se o banco nao respondeu."""
+        resp = self._http.get(
+            f"{self._rest_base}/telemetry",
+            params={
+                "select": "id",
+                "machine_id": f"eq.{event.machine_id}",
+                "category": f"eq.{event.category}",
+                "received_at": f"eq.{event.received_at.isoformat()}",
+                "limit": "1",
+            },
+            timeout=self._timeout,
+        )
         if resp.status_code != 200:
-            # banco sem held_until/repeats (migration 0026)
-            _log("WARN", "estado.sem_colunas", status=resp.status_code, resposta=_resposta(resp))
-            return False
-        # A permissao de ATUALIZAR tambem: sem ela a linha do estado nunca
-        # ganharia o "mantido ate", e o historico mostraria buracos. Atualiza uma
-        # linha que nao existe (id -1): so a permissao e conferida.
-        try:
-            resp = self._http.patch(
-                f"{self._rest_base}/telemetry",
-                params={"id": "eq.-1"},
-                json={"repeats": 0},
-                headers={"Prefer": "return=minimal"},
-                timeout=self._timeout,
-            )
-        except requests.RequestException as exc:
-            _log("WARN", "estado.verificacao_falhou", etapa="permissao", erro=exc)
-            return None
-        if resp.status_code in (200, 204):
-            return True
-        if resp.status_code >= 500:
-            _log("WARN", "estado.verificacao_falhou", etapa="permissao",
-                 status=resp.status_code, resposta=_resposta(resp))
-            return None
-        # sem permissao de atualizar held_until/repeats
-        _log("WARN", "estado.sem_permissao", status=resp.status_code, resposta=_resposta(resp))
-        return False
+            raise requests.RequestException(f"HTTP {resp.status_code} ao conferir a linha")
+        rows = resp.json()
+        return int(rows[0]["id"]) if rows else None
 
-    def extend_hold(self, row_id: int, held_until, repeats: int) -> bool:
+    def last_state(self, machine_id: str, category: str) -> LastState | None:
+        """A ultima linha do topico, para o estado continuar depois de um
+        reinicio em vez de abrir linha nova. Uma busca pelo indice
+        (machine_id, category, received_at). Levanta excecao se o banco nao
+        respondeu: quem chama espera e tenta de novo."""
+        resp = self._http.get(
+            f"{self._rest_base}/telemetry",
+            params={
+                "select": "id,tenant_id,received_at,held_until,repeats,payload",
+                "machine_id": f"eq.{machine_id}",
+                "category": f"eq.{category}",
+                "order": "received_at.desc",
+                "limit": "1",
+            },
+            timeout=self._timeout,
+        )
+        if resp.status_code != 200:
+            raise requests.RequestException(
+                f"HTTP {resp.status_code} ao ler o ultimo estado: {_resposta(resp)}"
+            )
+        rows = resp.json()
+        if not rows:
+            return None
+        r = rows[0]
+        return LastState(
+            row_id=int(r["id"]),
+            received_at=_dt(r["received_at"]),
+            held_until=_dt(r["held_until"]) if r.get("held_until") else None,
+            repeats=int(r.get("repeats") or 0),
+            payload=r.get("payload"),
+            tenant_id=r.get("tenant_id"),
+        )
+
+    def extend_hold(self, row_id: int, held_until, repeats: int) -> bool | None:
         """Uma tentativa so: quem chama tenta de novo no proximo ciclo, e a
-        thread de gravacao nao pode ficar presa esperando retentativas."""
+        thread de gravacao nao pode ficar presa esperando retentativas.
+
+        Pede o id de volta: o PATCH de uma linha que nao existe mais responde
+        sucesso sem tocar em nada, e o estado seguiria absorvendo mensagens numa
+        linha apagada. Lista vazia = None (a linha sumiu)."""
         try:
             resp = self._http.patch(
                 f"{self._rest_base}/telemetry",
-                params={"id": f"eq.{row_id}"},
+                params={"id": f"eq.{row_id}", "select": "id"},
                 json={"held_until": held_until.isoformat(), "repeats": int(repeats)},
-                headers={"Prefer": "return=minimal"},
+                headers={"Prefer": "return=representation"},
                 timeout=self._timeout,
             )
         except requests.RequestException as exc:
@@ -277,7 +294,12 @@ class SupabaseTelemetryRepository:
                 "WARN", "banco.erro_rede", tabela="telemetry", operacao="estender_estado", linha=row_id, erro=exc
             )
             return False
-        if resp.status_code in (200, 204):
+        if resp.status_code == 200:
+            try:
+                return True if resp.json() else None
+            except ValueError:
+                return True
+        if resp.status_code == 204:
             return True
         _log_limitado(
             "WARN", "banco.update_falhou", tabela="telemetry", operacao="estender_estado", linha=row_id,

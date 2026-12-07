@@ -324,9 +324,15 @@ class TestEsteiraComRelogioFalso(unittest.TestCase):
             def __init__(self):
                 self.gravadas = []
 
-            def save(self, event):
+            def insert(self, event):
                 self.gravadas.append(event)
+                return len(self.gravadas)
+
+            def extend_hold(self, row_id, held_until, repeats):
                 return True
+
+            def last_state(self, machine_id, category):
+                return None
 
         banco, logs, relogio = Banco(), Logs(), Relogio()
         p = IngestPipeline(IngestTelemetry(machines=Maquinas(), telemetry=banco), log=logs, clock=relogio)

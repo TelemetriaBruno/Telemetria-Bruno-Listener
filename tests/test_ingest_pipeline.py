@@ -41,11 +41,17 @@ class BancoLento:
         self.gravadas = []
         self.lock = threading.Lock()
 
-    def save(self, event):
+    def insert(self, event):
         time.sleep(self.atraso)
         with self.lock:
             self.gravadas.append(event)
-        return not self.falha
+            return None if self.falha else len(self.gravadas)
+
+    def extend_hold(self, row_id, held_until, repeats):
+        return True
+
+    def last_state(self, machine_id, category):
+        return None
 
 
 class Painel:
@@ -133,9 +139,9 @@ class TestEsteira(unittest.TestCase):
         liberar = threading.Event()
 
         class BancoParado(BancoLento):
-            def save(self, event):
+            def insert(self, event):
                 liberar.wait(5)
-                return super().save(event)
+                return super().insert(event)
 
         banco, reserva = BancoParado(), Reserva()
         p, logs = esteira(banco, reserva=reserva, max_gravacao=3)
@@ -176,10 +182,10 @@ class TestEsteira(unittest.TestCase):
 
     def test_excecao_na_gravacao_nao_mata_a_thread(self):
         class BancoQuebrado(BancoLento):
-            def save(self, event):
+            def insert(self, event):
                 if event.payload.get("i") == 0:
                     raise RuntimeError("conexao caiu")
-                return super().save(event)
+                return super().insert(event)
 
         banco = BancoQuebrado()
         p, logs = esteira(banco)
@@ -198,9 +204,9 @@ class TestEsteira(unittest.TestCase):
         liberar = threading.Event()
 
         class BancoParado(BancoLento):
-            def save(self, event):
+            def insert(self, event):
                 liberar.wait(5)
-                return True
+                return 1
 
         p, logs = esteira(BancoParado())
         for i in range(260):

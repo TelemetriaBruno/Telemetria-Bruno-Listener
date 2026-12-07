@@ -5,7 +5,9 @@ Fluxo:
   1. Faz parse do topico ({machine_code}/{data_type}).
   2. Resolve a maquina (via MachineRepository); auto-registra como pendente
      (sem cliente) se ainda nao existir. So falha se o repositorio cair.
-  3. Monta o TelemetryEvent e persiste (via TelemetryRepository).
+  3. Monta o TelemetryEvent e persiste (via TelemetryRepository), seguindo a
+     regra de domain/hold.py: mensagem igual a anterior do topico nunca vira
+     linha, so estende o estado aberto.
 
 Os passos 1-2 (prepare) e 3 (persist) sao separados porque rodam em threads
 diferentes no Listener (ver infrastructure/ingest_pipeline.py): o painel recebe
@@ -76,9 +78,9 @@ class IngestTelemetry:
         self._clock = clock
         self._alarms = alarms
         self._positions = positions
-        # Estado mantido (ver domain/hold.py). None = grava toda leitura, como
-        # antes; e o modo do repositorio que nao sabe devolver o id da linha.
-        self._held = held
+        # A regra de gravacao (domain/hold.py) vale sempre: nao ha modo que
+        # grave toda mensagem.
+        self._held = held if held is not None else HeldStates(telemetry, log=log)
         # log(nivel, evt, **campos); o main.py injeta o de logfmt, limitado (a
         # falha de alarme/posicao pode se repetir a cada mensagem)
         self._log = log
@@ -141,39 +143,25 @@ class IngestTelemetry:
         posicao sao best-effort."""
         return self.persist_outcome(event) is not PersistOutcome.FAILED
 
-    def enable_hold(self, held: HeldStates) -> bool:
-        """Liga o estado mantido com o Listener ja rodando: a checagem do banco
-        (main.py) roda em segundo plano e so confirma quando o banco responde.
-        Ate la cada leitura vira uma linha, como sem o estado mantido. Uma
-        atribuicao so: a thread de gravacao le `_held` a cada mensagem."""
-        if self._held is not None:
-            return False
-        self._held = held
-        return True
-
     def flush_held(self, final: bool = False) -> int:
         """Atualiza no banco o "mantido ate" dos estados abertos: os parados ha
         algum tempo, ou todos (`final`, no encerramento)."""
-        if self._held is None:
-            return 0
         return self._held.flush_all() if final else self._held.flush_due()
 
     def persist_outcome(self, event: TelemetryEvent) -> PersistOutcome:
+        # Igual a anterior do topico: o painel ja recebeu (o aviso sai antes da
+        # gravacao), e o banco so registra que o valor continuou ate agora. Nada
+        # de alarme, posicao nem copia em arquivo: o valor e o mesmo que ja os
+        # gerou.
+        if self._held.absorb(event):
+            return PersistOutcome.HELD
+
         if self._fallback is not None:
             self._fallback.write(event)
 
-        # Igual a anterior do topico: o painel ja recebeu (o aviso sai antes da
-        # gravacao), e o banco so registra que o valor continuou ate agora. Nada
-        # de alarme nem de posicao: o valor e o mesmo que ja os gerou.
-        if self._held is not None and self._held.absorb(event):
-            return PersistOutcome.HELD
-
-        if self._held is not None:
-            row_id = self._telemetry.insert(event)
-            saved = row_id is not None
-            self._held.opened(event, row_id)
-        else:
-            saved = self._telemetry.save(event)
+        row_id = self._telemetry.insert(event)
+        saved = row_id is not None
+        self._held.opened(event, row_id)
 
         # Alarme: se esta linha e uma ATIVACAO, grava tambem na tabela dedicada
         # `alarms`; se e o "Maquina sem alarmes", fecha os alarmes abertos do

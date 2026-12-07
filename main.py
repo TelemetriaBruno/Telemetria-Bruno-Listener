@@ -10,11 +10,9 @@ Uso:
 """
 
 import signal
-import threading
 from datetime import timedelta
 
 from app.application.held_states import HeldStates
-from app.application.hold_activation import activate_hold_when_ready
 from app.application.ingest_telemetry import IngestTelemetry
 from app.infrastructure.config import Settings
 from app.infrastructure.health_server import start_health_server
@@ -89,18 +87,12 @@ def main() -> None:
     # que mantem a maquina no mapa depois de desligada.
     positions = None if file_mode else SupabaseMachinePositionRepository(settings, http)
 
-    # Estado mantido: leitura igual a anterior do topico nao vira linha nova, so
-    # estende "mantido ate" na linha do estado (ver app/domain/hold.py). So liga
-    # quando o banco confirma as colunas (migration 0026). A checagem roda em
-    # segundo plano e insiste enquanto o banco nao responde (ver
-    # app/application/hold_activation.py); ate ligar, grava toda leitura.
-    verificar_estado = not file_mode and settings.hold_repeated
-    if not file_mode and not settings.hold_repeated:
-        log("INFO", "estado.desligado", motivo="hold_repeated_false")
-    if not file_mode:
-        inicio["estado_mantido"] = "verificando" if verificar_estado else False
-        if verificar_estado:
-            inicio["estado_flush_s"] = settings.hold_flush_s
+    # Regra de gravacao (app/domain/hold.py): mensagem igual a anterior do topico
+    # nunca vira linha nova, so estende "mantido ate" na linha do estado. Vale
+    # sempre: nao ha checagem que a desligue nem modo que grave toda mensagem.
+    held = HeldStates(telemetry, flush_after=timedelta(seconds=settings.hold_flush_s), log=log_limitado)
+    inicio["repetidas"] = "nunca_gravadas"
+    inicio["estado_flush_s"] = settings.hold_flush_s
 
     ingest = IngestTelemetry(
         machines=machines,
@@ -108,25 +100,9 @@ def main() -> None:
         fallback=fallback,
         alarms=alarms,
         positions=positions,
+        held=held,
         log=log_limitado,
     )
-
-    if verificar_estado:
-        # Sessao HTTP propria: a checagem roda em outra thread, e a sessao de
-        # `telemetry` e da thread de gravacao. O HeldStates usa `telemetry`.
-        verificador = SupabaseTelemetryRepository(settings, build_http_session(settings))
-
-        def ligar_estado() -> None:
-            ingest.enable_hold(
-                HeldStates(telemetry, flush_after=timedelta(seconds=settings.hold_flush_s), log=log_limitado)
-            )
-
-        threading.Thread(
-            target=activate_hold_when_ready,
-            kwargs={"check": verificador.supports_hold, "enable": ligar_estado, "log": log},
-            name="estado-mantido",
-            daemon=True,
-        ).start()
 
     notifier = None
     inicio["push"] = bool(settings.stream_notify_url)
